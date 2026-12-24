@@ -82,6 +82,11 @@ class MainActivity : Activity() {
 
     override fun onPause() { super.onPause(); save() }
 
+    override fun onDestroy() {
+        cerrarVideo()
+        super.onDestroy()
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (enVideo) { cerrarVideo(); showTab(0) } else if (tab != 0) showTab(0) else super.onBackPressed()
@@ -183,15 +188,32 @@ class MainActivity : Activity() {
             }.setNegativeButton("Cancelar", null).show()
     }
 
+    private var modoSelRefs = false
+    private val selRefIds = linkedSetOf<String>()
+
     private fun showPersonas() {
-        val box = page()
-        box.add(tv("Personas y referencias", 22f, bold = true))
         val per = data.persona()
         if (per == null) {
+            modoSelRefs = false; selRefIds.clear()
+            val box = page()
+            box.add(tv("Personas y referencias", 22f, bold = true))
             box.add(tv("Crea el perfil de una persona y agrega sus fotos o fotogramas de video. Todo queda en tu teléfono, sin internet.", 15f, SUB))
             box.add(btn("＋ Nueva persona", true) { nuevaPersona { showPersonas() } })
             return
         }
+        // Limpia IDs seleccionados que ya no existan en esta persona
+        val validIds = per.refs.map { it.id }.toSet()
+        selRefIds.retainAll(validIds)
+        if (per.refs.isEmpty()) { modoSelRefs = false; selRefIds.clear() }
+
+        content.removeAllViews()
+        val wrapper = vbox()
+        val sv = ScrollView(this)
+        val box = vbox().apply { setPadding(dp(12), dp(12), dp(12), dp(24)) }
+        sv.addView(box)
+        wrapper.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        box.add(tv("Personas y referencias", 22f, bold = true))
         val sp = Spinner(this)
         val nombres = data.personas.map { it.nombre }
         sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, nombres)
@@ -199,7 +221,7 @@ class MainActivity : Activity() {
         sp.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) {
                 val n = data.personas[pos]
-                if (n.id != data.persona()?.id) { data.actual = n.id; save(); showPersonas() }
+                if (n.id != data.persona()?.id) { data.actual = n.id; modoSelRefs = false; selRefIds.clear(); save(); showPersonas() }
             }
             override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
         }
@@ -210,23 +232,149 @@ class MainActivity : Activity() {
 
         val ck = card()
         ck.add(tv("Ángulos sugeridos (de tus documentos)", 16f, bold = true), 0)
-        ck.add(tv("Usa 4–6 fotos o fotogramas nítidos: sin desenfoque, sin texto encima y con los ojos abiertos. Toca cada imagen para ponerle su ángulo.", 13f, SUB), 0)
+        ck.add(tv("Usa 4–6 fotos o fotogramas nítidos: sin desenfoque, sin texto encima y con los ojos abiertos. Toca cada imagen para ponerle su ángulo o mantén presionado para elegir varias.", 13f, SUB), 0)
         Angulos.checklist(per.refs.map { it.tag }).forEach { ck.add(tv((if (it.ok) "✓ " else "○ ") + it.texto, 14f, if (it.ok) OK else TXT), 0) }
         val faltan = Angulos.TODOS.filter { t -> t != Angulos.SIN && per.refs.none { it.tag == t } }
         if (faltan.isNotEmpty()) ck.add(tv("Te faltan: " + faltan.joinToString(", "), 13f, SUB), 0)
         box.add(ck)
 
         box.add(tv("Referencias (${per.refs.size})", 17f, bold = true))
-        if (per.refs.isEmpty()) box.add(tv("Aún no hay imágenes. Agrega fotos de la galería o saca fotogramas de un video.", 14f, SUB))
-        grid(box, per.refs.map { r ->
-            val f = Store.refFile(this, r)
-            Triple(f, "${r.tag}\n${Sharpness.etiqueta(r.score)} · ${r.score.roundToInt()}", { refMenu(per, r) })
-        })
-        if (per.refs.isNotEmpty()) {
-            box.add(row(btn("⇅ Ordenar por nitidez") { per.refs.sortByDescending { it.score }; save(); showPersonas() },
-                btn("▦ Hoja de contacto", true) { exportarContacto(per) }))
-            box.add(btn("📤 Compartir referencias + prompt de rostro") { compartirRefs(per, promptTexto("face")) })
+        if (per.refs.isEmpty()) {
+            box.add(tv("Aún no hay imágenes. Agrega fotos de la galería o saca fotogramas de un video.", 14f, SUB))
+        } else {
+            box.add(row(
+                btn(if (modoSelRefs) "✕ Salir selección" else "☑ Seleccionar varias", modoSelRefs) {
+                    modoSelRefs = !modoSelRefs
+                    if (!modoSelRefs) selRefIds.clear()
+                    showPersonas()
+                },
+                btn("⇅ Por nitidez") { per.refs.sortByDescending { it.score }; save(); showPersonas() }
+            ))
         }
+
+        // Barra inferior fija para modo selección múltiple en Personas
+        val refBar = vbox().apply {
+            setBackgroundColor(CARD)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            visibility = if (modoSelRefs) View.VISIBLE else View.GONE
+        }
+        val refBarStatus = tv("", 13f, ACC, true)
+        val btnRefAll = btn("✓ Todas") {}
+        val btnRefPlant = btn("▦ A Plantillas", true) {}
+        val btnRefDel = btn("🗑 Borrar") {}
+        refBar.addView(refBarStatus, lp(m = 2))
+        refBar.addView(row(btnRefAll, btnRefPlant, btnRefDel), lp(m = 0))
+
+        // Grilla de referencias con actualización en el sitio (sin perder scroll)
+        class RefHolder(val cell: LinearLayout, val iv: ImageView, val badge: TextView, val label: TextView)
+        val refHolders = HashMap<String, RefHolder>()
+
+        fun refreshRefVisuals() {
+            val orderList = selRefIds.toList()
+            val anySelected = orderList.isNotEmpty()
+            per.refs.forEach { r ->
+                val h = refHolders[r.id] ?: return@forEach
+                val idx = orderList.indexOf(r.id)
+                val isSel = idx >= 0
+                h.cell.background = bg(CARD, 10, if (isSel) ACC else 0)
+                h.iv.alpha = if (!modoSelRefs || !anySelected || isSel) 1f else 0.72f
+                if (isSel) {
+                    h.badge.text = "✓ #${idx + 1}"
+                    h.badge.visibility = View.VISIBLE
+                } else {
+                    h.badge.visibility = View.GONE
+                }
+                h.label.setTextColor(if (isSel) ACC else SUB)
+            }
+            refBar.visibility = if (modoSelRefs) View.VISIBLE else View.GONE
+            val n = selRefIds.size
+            refBarStatus.text = if (n == 0) "Toca las referencias para elegirlas" else "$n referencia(s) elegida(s)"
+            btnRefAll.text = if (n == per.refs.size) "✕ Ninguna" else "✓ Todas"
+            btnRefPlant.text = "▦ A Plantillas ($n)"
+            btnRefDel.text = "🗑 Borrar ($n)"
+        }
+
+        btnRefAll.setOnClickListener {
+            if (selRefIds.size == per.refs.size) selRefIds.clear() else per.refs.forEach { selRefIds.add(it.id) }
+            refreshRefVisuals()
+        }
+        btnRefPlant.setOnClickListener {
+            val elegidas = per.refs.filter { it.id in selRefIds }
+            if (elegidas.isEmpty()) { toast("Elige al menos una referencia"); return@setOnClickListener }
+            val spec = Layouts.byId(data.layoutActual)
+            val states = data.panels(per.id, spec)
+            val asg = AutoFill.asignar(spec.panels, elegidas.map { RefInfo(it.id, it.tag, it.score) })
+            asg.forEachIndexed { i, id -> states[i].refId = id; states[i].zoom = 1.0; states[i].panX = 0.0; states[i].panY = 0.0 }
+            modoSelRefs = false; selRefIds.clear(); save()
+            toast("Plantilla cargada con ${elegidas.size} referencia(s)")
+            showTab(1)
+        }
+        btnRefDel.setOnClickListener {
+            val elegidas = per.refs.filter { it.id in selRefIds }
+            if (elegidas.isEmpty()) { toast("Elige al menos una referencia"); return@setOnClickListener }
+            AlertDialog.Builder(this).setTitle("¿Borrar ${elegidas.size} referencia(s)?")
+                .setMessage("Se borrarán de la app. Las copias guardadas en tu Galería no se tocan.")
+                .setPositiveButton("Borrar") { _, _ ->
+                    elegidas.forEach { Store.refFile(this, it).delete(); per.refs.remove(it) }
+                    selRefIds.clear()
+                    if (per.refs.isEmpty()) modoSelRefs = false
+                    save(); showPersonas()
+                }.setNegativeButton("Cancelar", null).show()
+        }
+
+        var curRow: LinearLayout? = null
+        per.refs.forEachIndexed { i, r ->
+            if (i % 3 == 0) { curRow = LinearLayout(this); box.addView(curRow, lp(m = 0)) }
+            val cell = vbox().apply { background = bg(CARD, 10); setPadding(dp(4), dp(4), dp(4), dp(4)) }
+            val frame = FrameLayout(this)
+            val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(Color.WHITE) }
+            frame.addView(iv, FrameLayout.LayoutParams(-1, dp(120)))
+            val badge = TextView(this).apply {
+                textSize = 11f; setTextColor(BG); typeface = Typeface.DEFAULT_BOLD
+                background = bg(ACC, 8); setPadding(dp(6), dp(2), dp(6), dp(2))
+                visibility = View.GONE
+            }
+            frame.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+            cell.addView(frame, LinearLayout.LayoutParams(-1, dp(120)))
+            val label = tv("${r.tag}\n${Sharpness.etiqueta(r.score)} · ${r.score.roundToInt()}", 11f, SUB).apply { maxLines = 3 }
+            cell.addView(label)
+            refHolders[r.id] = RefHolder(cell, iv, badge, label)
+            cell.setOnClickListener {
+                if (modoSelRefs) {
+                    if (r.id in selRefIds) selRefIds.remove(r.id) else selRefIds.add(r.id)
+                    refreshRefVisuals()
+                } else {
+                    refMenu(per, r)
+                }
+            }
+            cell.setOnLongClickListener {
+                if (!modoSelRefs) {
+                    modoSelRefs = true
+                    selRefIds.add(r.id)
+                    refreshRefVisuals()
+                } else {
+                    elegirAngulo(r.tag) {
+                        r.tag = it; save()
+                        label.text = "${r.tag}\n${Sharpness.etiqueta(r.score)} · ${r.score.roundToInt()}"
+                    }
+                }
+                true
+            }
+            curRow!!.addView(cell, lp(0, -2, 1f, 3))
+            val f = Store.refFile(this, r)
+            async { val b = Img.thumb(f, 280); runOnUiThread { if (b != null) iv.setImageBitmap(b) } }
+        }
+        val rest = per.refs.size % 3
+        if (rest != 0) repeat(3 - rest) { curRow!!.addView(View(this), lp(0, 1, 1f, 3)) }
+        refreshRefVisuals()
+
+        if (per.refs.isNotEmpty()) {
+            box.add(row(btn("▦ Hoja de contacto", true) { exportarContacto(per) },
+                btn("📤 Compartir + prompt") { compartirRefs(per, promptTexto("face")) }))
+        }
+
+        wrapper.addView(refBar, LinearLayout.LayoutParams(-1, -2))
+        content.addView(wrapper)
     }
 
     private fun grid(box: LinearLayout, items: List<Triple<File, String, () -> Unit>>, cols: Int = 3, selected: (Int) -> Boolean = { false }, long: ((Int) -> Unit)? = null) {
@@ -243,7 +391,7 @@ class MainActivity : Activity() {
             cell.setOnClickListener { click() }
             if (long != null) cell.setOnLongClickListener { long(i); true }
             r!!.addView(cell, lp(0, -2, 1f, 3))
-            async { val b = Img.thumb(f); runOnUiThread { if (b != null) iv.setImageBitmap(b) } }
+            async { val b = Img.thumb(f, 280); runOnUiThread { if (b != null) iv.setImageBitmap(b) } }
         }
         val rest = items.size % cols
         if (rest != 0) repeat(cols - rest) { r!!.addView(View(this), lp(0, 1, 1f, 3)) }
@@ -343,22 +491,65 @@ class MainActivity : Activity() {
     }
 
     // ---------- VIDEO → FOTOGRAMAS ----------
-    private class Cand(val ms: Long, val file: File, val score: Double, var sel: Boolean = false, var tag: String = Angulos.SIN)
+    private class Cand(
+        val id: String = UUID.randomUUID().toString(),
+        val ms: Long,
+        val file: File,
+        val score: Double,
+        var sel: Boolean = false,
+        var tag: String = Angulos.SIN,
+        var saved: Boolean = false
+    )
+    private class CandHolder(
+        val cell: LinearLayout,
+        val iv: ImageView,
+        val badge: TextView,
+        val label: TextView
+    )
+    private val mmrLock = Any()
     private var mmr: MediaMetadataRetriever? = null
     private var videoDur = 0L
     private val cands = mutableListOf<Cand>()
+    private val selectedOrder = mutableListOf<String>()
+    private val candHolders = HashMap<String, CandHolder>()
     @Volatile private var cancelar = false
     @Volatile private var ocupado = false
+    @Volatile private var extrayendo = false
+
+    private var intervaloMs = 1000L
+    private var maxFrames = 60
+    private var rangeStartMs = 0L
+    private var rangeEndMs = 0L
+    private var scrubMs = 0L
+    private var ordenNitidez = false
+
+    // Referencias vivas de la vista de video para actualizar sin reconstruir ni perder scroll
+    private var candHeaderTv: TextView? = null
+    private var candControlsBox: LinearLayout? = null
+    private var candGridContainer: LinearLayout? = null
+    private var btnOrdenCand: Button? = null
+    private var bottomSelTv: TextView? = null
+    private var btnSaveSel: Button? = null
+    private var btnSaveAndTemplate: Button? = null
+    private var videoBottomBar: LinearLayout? = null
 
     private fun abrirVideo(u: Uri) {
         cerrarVideo()
         try {
             val m = MediaMetadataRetriever()
             m.setDataSource(this, u)
-            videoDur = m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            mmr = m
+            val dur = m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            synchronized(mmrLock) {
+                mmr = m
+                videoDur = dur
+            }
         } catch (e: Exception) { toast("No pude abrir ese video"); return }
-        cands.clear()
+        synchronized(cands) { cands.clear() }
+        selectedOrder.clear()
+        candHolders.clear()
+        rangeStartMs = 0L
+        rangeEndMs = videoDur
+        scrubMs = 0L
         File(cacheDir, "frames").apply { deleteRecursively(); mkdirs() }
         enVideo = true
         showVideo()
@@ -367,57 +558,322 @@ class MainActivity : Activity() {
     private fun cerrarVideo() {
         cancelar = true
         enVideo = false
-        try { mmr?.release() } catch (e: Exception) { }
-        mmr = null
+        extrayendo = false
+        candHolders.clear()
+        candHeaderTv = null; candControlsBox = null; candGridContainer = null
+        btnOrdenCand = null; bottomSelTv = null; btnSaveSel = null; btnSaveAndTemplate = null; videoBottomBar = null
+        synchronized(mmrLock) {
+            try { mmr?.release() } catch (_: Exception) { }
+            mmr = null
+        }
     }
 
-    private fun tiempo(ms: Long): String { val s = ms / 1000.0; return String.format(Locale.US, "%d:%04.1f", (s / 60).toInt(), s % 60) }
+    private fun tiempo(ms: Long): String {
+        val s = max(0L, ms) / 1000.0
+        return String.format(Locale.US, "%d:%04.1f", (s / 60).toInt(), s % 60)
+    }
 
     private fun frameAt(ms: Long, maxSide: Int, exacto: Boolean): Bitmap? {
-        val m = mmr ?: return null
-        val opt = if (exacto) MediaMetadataRetriever.OPTION_CLOSEST else MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-        return try { synchronized(m) { m.getScaledFrameAtTime(ms * 1000, opt, maxSide, maxSide) } } catch (e: Exception) { null }
+        synchronized(mmrLock) {
+            val m = mmr ?: return null
+            val us = ms.coerceIn(0L, max(0L, videoDur)) * 1000L
+            val opt = if (exacto) MediaMetadataRetriever.OPTION_CLOSEST else MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            var b = try { m.getScaledFrameAtTime(us, opt, maxSide, maxSide) } catch (_: Exception) { null }
+            if (b == null && exacto) {
+                b = try { m.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxSide, maxSide) } catch (_: Exception) { null }
+            }
+            if (b == null) {
+                b = try { m.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) } catch (_: Exception) { null }
+            }
+            return b
+        }
     }
 
-    private fun agregarCand(ms: Long, b: Bitmap) {
+    private fun agregarCand(ms: Long, b: Bitmap): Cand {
         val f = File(File(cacheDir, "frames"), "f_" + ms + "_" + UUID.randomUUID().toString().take(6) + ".jpg")
-        Img.saveJpeg(b, f, 96)
-        synchronized(cands) { cands.add(Cand(ms, f, Img.score(b))) }
+        Img.saveJpeg(b, f, 95)
+        val sc = Img.score(b)
+        val c = Cand(ms = ms, file = f, score = sc)
+        synchronized(cands) { cands.add(c) }
+        return c
     }
 
-    private var intervaloMs = 1000L
-    private var scrubMs = 0L
-    private var ordenNitidez = false
+    private fun toggleCandSel(c: Cand) {
+        c.sel = !c.sel
+        if (c.sel) {
+            if (c.id !in selectedOrder) selectedOrder.add(c.id)
+        } else {
+            selectedOrder.remove(c.id)
+        }
+        refreshCandVisuals()
+    }
+
+    private fun candLabelText(c: Cand, isTop: Boolean): String {
+        val star = if (isTop) "★ " else ""
+        val savedMark = if (c.saved) " (guardado)" else ""
+        val ang = if (c.tag != Angulos.SIN) "\n" + c.tag else ""
+        return star + tiempo(c.ms) + savedMark + "\n" + Sharpness.etiqueta(c.score) + " · " + c.score.roundToInt() + ang
+    }
+
+    private fun refreshCandVisuals() {
+        val lista = synchronized(cands) { cands.toList() }
+        val validIds = lista.map { it.id }.toSet()
+        selectedOrder.retainAll(validIds)
+        // Asegura que todo c.sel este en selectedOrder
+        lista.forEach { c ->
+            if (c.sel && c.id !in selectedOrder) selectedOrder.add(c.id)
+            if (!c.sel) selectedOrder.remove(c.id)
+        }
+        val anySelected = selectedOrder.isNotEmpty()
+        val topIds = Sharpness.mejores(lista.map { it.score }, 6).map { lista[it].id }.toSet()
+        lista.forEach { c ->
+            val h = candHolders[c.id] ?: return@forEach
+            val idx = selectedOrder.indexOf(c.id)
+            val isSel = idx >= 0
+            h.cell.background = bg(CARD, 10, if (isSel) ACC else 0)
+            h.iv.alpha = if (!anySelected || isSel) 1f else 0.72f
+            if (isSel) {
+                h.badge.text = "✓ #${idx + 1}"
+                h.badge.visibility = View.VISIBLE
+            } else {
+                h.badge.visibility = View.GONE
+            }
+            h.label.text = candLabelText(c, c.id in topIds)
+            h.label.setTextColor(if (isSel) ACC else SUB)
+        }
+        val n = selectedOrder.size
+        bottomSelTv?.text = if (n == 0) "0 seleccionados · toca fotogramas para elegir varios" else "$n seleccionado(s)"
+        btnSaveSel?.text = "💾 Guardar $n"
+        btnSaveAndTemplate?.text = "▦ Guardar y armar plantilla"
+        videoBottomBar?.visibility = if (lista.isNotEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun rebuildCandGrid() {
+        val container = candGridContainer ?: return
+        container.removeAllViews()
+        candHolders.clear()
+        val lista = synchronized(cands) { cands.toList() }
+        val ordenada = if (ordenNitidez) lista.sortedByDescending { it.score } else lista.sortedBy { it.ms }
+        val topIds = Sharpness.mejores(ordenada.map { it.score }, 6).map { ordenada[it].id }.toSet()
+        candHeaderTv?.text = "Fotogramas (${lista.size}) · ★ = 6 más nítidas · toque = elegir · mantén = ángulo"
+        candControlsBox?.visibility = if (lista.isNotEmpty()) View.VISIBLE else View.GONE
+        btnOrdenCand?.text = if (ordenNitidez) "⇅ Ordenar por tiempo" else "⇅ Ordenar por nitidez"
+
+        var curRow: LinearLayout? = null
+        ordenada.forEachIndexed { i, c ->
+            if (i % 3 == 0) { curRow = LinearLayout(this); container.addView(curRow, lp(m = 0)) }
+            val cell = vbox().apply { background = bg(CARD, 10); setPadding(dp(4), dp(4), dp(4), dp(4)) }
+            val frame = FrameLayout(this)
+            val iv = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(Color.BLACK) }
+            frame.addView(iv, FrameLayout.LayoutParams(-1, dp(115)))
+            val badge = TextView(this).apply {
+                textSize = 11f; setTextColor(BG); typeface = Typeface.DEFAULT_BOLD
+                background = bg(ACC, 8); setPadding(dp(6), dp(2), dp(6), dp(2))
+                visibility = View.GONE
+            }
+            frame.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+            cell.addView(frame, LinearLayout.LayoutParams(-1, dp(115)))
+            val label = tv(candLabelText(c, c.id in topIds), 11f, SUB).apply { maxLines = 3 }
+            cell.addView(label)
+            candHolders[c.id] = CandHolder(cell, iv, badge, label)
+            cell.setOnClickListener { toggleCandSel(c) }
+            cell.setOnLongClickListener {
+                elegirAngulo(c.tag) {
+                    c.tag = it
+                    if (!c.sel) {
+                        c.sel = true
+                        if (c.id !in selectedOrder) selectedOrder.add(c.id)
+                    }
+                    refreshCandVisuals()
+                }
+                true
+            }
+            curRow!!.addView(cell, lp(0, -2, 1f, 3))
+            val f = c.file
+            val cached = Img.cache.get(f.absolutePath + "@260")
+            if (cached != null) {
+                iv.setImageBitmap(cached)
+            } else {
+                async { val b = Img.thumb(f, 260); runOnUiThread { if (b != null) iv.setImageBitmap(b) } }
+            }
+        }
+        val rest = ordenada.size % 3
+        if (rest != 0) repeat(3 - rest) { curRow!!.addView(View(this), lp(0, 1, 1f, 3)) }
+        refreshCandVisuals()
+    }
 
     private fun showVideo() {
-        val box = page()
-        box.add(row(btn("← Volver") { cerrarVideo(); showTab(0) }, tv("Fotogramas del video", 18f, bold = true)))
         val per = data.persona() ?: return
-        box.add(tv("Duración: ${tiempo(videoDur)} · Persona: ${per.nombre}", 13f, SUB))
+        content.removeAllViews()
+        val wrapper = vbox()
+        val sv = ScrollView(this)
+        val box = vbox().apply { setPadding(dp(12), dp(12), dp(12), dp(24)) }
+        sv.addView(box)
+        wrapper.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        val a = card()
-        a.add(tv("Automático", 16f, bold = true), 0)
-        val lbl = tv("", 14f)
-        fun upd() { lbl.text = "Un fotograma cada " + String.format(Locale.US, "%.1f", intervaloMs / 1000.0) + " s (máx. 60)" }
-        upd()
-        a.add(lbl, 0)
-        val sb = SeekBar(this).apply { max = 19; progress = ((intervaloMs / 500) - 1).toInt().coerceIn(0, 19) }
+        box.add(row(btn("← Volver") { cerrarVideo(); showTab(0) }, tv("Fotogramas del video", 18f, bold = true)))
+        box.add(tv("Duración: ${Frames.formatMinSec(videoDur)} (${tiempo(videoDur)}) · Persona: ${per.nombre}", 13f, SUB))
+
+        // ---------- TARJETA DE RANGO DE EXTRACCIÓN (min : seg) ----------
+        val rCard = card()
+        rCard.add(tv("Rango de extracción (min : seg)", 16f, bold = true), 0)
+
+        fun numBox(initVal: String, hintTxt: String) = EditText(this).apply {
+            setText(initVal); hint = hintTxt
+            inputType = InputType.TYPE_CLASS_NUMBER
+            gravity = Gravity.CENTER; textSize = 15f
+            setTextColor(TXT); setHintTextColor(SUB)
+            background = bg(CARD2, 8)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            minHeight = dp(42)
+        }
+
+        val sMin = numBox(((rangeStartMs / 1000L) / 60L).toString(), "min")
+        val sSec = numBox(((rangeStartMs / 1000L) % 60L).toString().padStart(2, '0'), "seg")
+        val eMin = numBox(((rangeEndMs / 1000L) / 60L).toString(), "min")
+        val eSec = numBox(((rangeEndMs / 1000L) % 60L).toString().padStart(2, '0'), "seg")
+        val rangoSummary = tv("", 13f, OK, true)
+        val intLbl = tv("", 14f)
+        var updatingFields = false
+
+        fun parseRangePair(): Pair<Long?, Long?> =
+            Frames.parseMinSec(sMin.text.toString(), sSec.text.toString()) to
+                Frames.parseMinSec(eMin.text.toString(), eSec.text.toString())
+
+        fun updateSummary() {
+            intLbl.text = "Intervalo: cada " + String.format(Locale.US, "%.1f", intervaloMs / 1000.0) + " s (límite máx. $maxFrames)"
+            val (s, e) = parseRangePair()
+            when {
+                s == null || e == null -> {
+                    rangoSummary.setTextColor(BAD)
+                    rangoSummary.text = "⚠ Revisa minutos y segundos (seg entre 0 y 59)"
+                }
+                s > videoDur -> {
+                    rangoSummary.setTextColor(BAD)
+                    rangoSummary.text = "⚠ 'Desde' supera la duración del video (${Frames.formatMinSec(videoDur)})"
+                }
+                e <= s -> {
+                    rangoSummary.setTextColor(BAD)
+                    rangoSummary.text = "⚠ 'Hasta' debe ser mayor que 'Desde'"
+                }
+                else -> {
+                    rangeStartMs = s.coerceIn(0L, videoDur)
+                    rangeEndMs = e.coerceIn(0L, videoDur)
+                    val est = Frames.tiemposRango(rangeStartMs, rangeEndMs, videoDur, intervaloMs, maxFrames).size
+                    val extra = if (e > videoDur) " (ajustado al fin)" else ""
+                    rangoSummary.setTextColor(OK)
+                    rangoSummary.text = "Rango: ${Frames.formatMinSec(rangeStartMs)} → ${Frames.formatMinSec(rangeEndMs)} (${Frames.formatDuracion(rangeEndMs - rangeStartMs)}) · ~$est fotogramas cada ${String.format(Locale.US, "%.1f", intervaloMs / 1000.0)} s$extra"
+                }
+            }
+        }
+
+        fun syncInputsFromState() {
+            updatingFields = true
+            val st = rangeStartMs.coerceIn(0L, videoDur) / 1000L
+            val en = rangeEndMs.coerceIn(0L, videoDur) / 1000L
+            sMin.setText((st / 60L).toString())
+            sSec.setText((st % 60L).toString().padStart(2, '0'))
+            eMin.setText((en / 60L).toString())
+            eSec.setText((en % 60L).toString().padStart(2, '0'))
+            updatingFields = false
+            updateSummary()
+        }
+
+        val tw = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { if (!updatingFields) updateSummary() }
+        }
+        listOf(sMin, sSec, eMin, eSec).forEach { it.addTextChangedListener(tw) }
+
+        fun timeInputRow(title: String, minEt: EditText, secEt: EditText, onUseCurrent: () -> Unit): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                addView(tv(title, 14f, TXT, true), LinearLayout.LayoutParams(dp(56), -2))
+                addView(minEt, LinearLayout.LayoutParams(dp(54), -2).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+                addView(tv(":", 16f, TXT, true).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(dp(14), -2))
+                addView(secEt, LinearLayout.LayoutParams(dp(54), -2).apply { setMargins(dp(2), dp(2), dp(6), dp(2)) })
+                addView(btn("Usar actual") { onUseCurrent() }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+            }
+        }
+
+        fun shiftStart(deltaMs: Long) {
+            rangeStartMs = (rangeStartMs + deltaMs).coerceIn(0L, videoDur)
+            syncInputsFromState()
+        }
+        fun shiftEnd(deltaMs: Long) {
+            rangeEndMs = (rangeEndMs + deltaMs).coerceIn(0L, videoDur)
+            syncInputsFromState()
+        }
+
+        rCard.add(timeInputRow("Desde:", sMin, sSec) { rangeStartMs = scrubMs.coerceIn(0L, videoDur); syncInputsFromState() }, 2)
+        rCard.add(row(btn("−1m") { shiftStart(-60_000L) }, btn("−10s") { shiftStart(-10_000L) }, btn("+10s") { shiftStart(10_000L) }, btn("+1m") { shiftStart(60_000L) }), 2)
+        rCard.add(timeInputRow("Hasta:", eMin, eSec) { rangeEndMs = scrubMs.coerceIn(0L, videoDur); syncInputsFromState() }, 2)
+        rCard.add(row(btn("−1m") { shiftEnd(-60_000L) }, btn("−10s") { shiftEnd(-10_000L) }, btn("+10s") { shiftEnd(10_000L) }, btn("+1m") { shiftEnd(60_000L) }), 2)
+        rCard.add(btn("↺ Todo el video (00:00 → ${Frames.formatMinSec(videoDur)})") {
+            rangeStartMs = 0L; rangeEndMs = videoDur; syncInputsFromState()
+        }, 2)
+        rCard.add(rangoSummary, 4)
+
+        rCard.add(intLbl, 0)
+        // Intervalo 0.5 s a 15.0 s (pasos de 0.5 s => 0..29)
+        val sb = SeekBar(this).apply { max = 29; progress = ((intervaloMs / 500L) - 1L).toInt().coerceIn(0, 29) }
         sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { intervaloMs = (p + 1) * 500L; upd() }
+            override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { intervaloMs = (p + 1) * 500L; updateSummary() }
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
         })
-        a.add(sb, 0)
-        val prog = tv("", 13f, ACC)
-        a.add(prog, 0)
-        a.add(row(btn("▶ Extraer automático", true) { extraerAuto(prog) }, btn("■ Detener") { cancelar = true }))
-        box.add(a)
+        rCard.add(sb, 0)
 
+        // Selector de límite máximo (30 / 60 / 80)
+        val limRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        limRow.addView(tv("Máx.:", 13f, SUB), LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, 0, dp(6), 0) })
+        val limBtns = mutableListOf<Pair<Int, Button>>()
+        fun refreshLimBtns() {
+            limBtns.forEach { (v, b) ->
+                val active = v == maxFrames
+                b.setTextColor(if (active) BG else TXT)
+                b.background = bg(if (active) ACC else CARD2, 10)
+            }
+        }
+        listOf(30, 60, 80).forEach { lim ->
+            val b = btn("$lim fotos", lim == maxFrames) { maxFrames = lim; refreshLimBtns(); updateSummary() }
+            limBtns.add(lim to b)
+            limRow.addView(b, lp(0, -2, 1f, 3))
+        }
+        rCard.add(limRow, 2)
+
+        val prog = tv("", 13f, ACC)
+        rCard.add(prog, 0)
+        rCard.add(row(
+            btn("▶ Extraer rango", true) {
+                val (s, e) = parseRangePair()
+                if (s == null || e == null) { toast("Revisa los minutos y segundos (seg: 0–59)"); return@btn }
+                if (s > videoDur) { toast("'Desde' supera la duración del video"); return@btn }
+                if (e <= s) { toast("'Hasta' debe ser mayor que 'Desde'"); return@btn }
+                rangeStartMs = s.coerceIn(0L, videoDur)
+                rangeEndMs = e.coerceIn(0L, videoDur)
+                iniciarExtraccionRango(rangeStartMs, rangeEndMs, prog)
+            },
+            btn("■ Detener") { cancelar = true }
+        ), 2)
+        rCard.add(btn("🗑 Limpiar lista de fotogramas") {
+            if (extrayendo) { toast("Primero detén la extracción en curso"); return@btn }
+            synchronized(cands) { cands.forEach { it.file.delete() }; cands.clear() }
+            selectedOrder.clear()
+            prog.text = ""
+            rebuildCandGrid()
+            toast("Lista limpia")
+        }, 2)
+        box.add(rCard)
+        updateSummary()
+
+        // ---------- TARJETA MANUAL ----------
         val mcard = card()
         mcard.add(tv("Manual (elige el momento exacto)", 16f, bold = true), 0)
         val iv = ImageView(this).apply { adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
-        mcard.addView(iv, LinearLayout.LayoutParams(-1, dp(220)))
-        val tl = tv(tiempo(scrubMs), 13f, SUB)
+        mcard.addView(iv, LinearLayout.LayoutParams(-1, dp(210)))
+        val tl = tv("${Frames.formatMinSec(scrubMs)} (${tiempo(scrubMs)})", 13f, SUB)
         mcard.add(tl, 0)
         val scrub = SeekBar(this).apply { max = max(1, (videoDur / 100).toInt()); progress = (scrubMs / 100).toInt() }
         fun preview(exacto: Boolean) {
@@ -427,73 +883,217 @@ class MainActivity : Activity() {
             async {
                 val b = frameAt(ms, if (exacto) 900 else 480, exacto)
                 ocupado = false
-                runOnUiThread { if (b != null && ms == scrubMs) iv.setImageBitmap(b) }
+                runOnUiThread { if (b != null && ms == scrubMs && enVideo) iv.setImageBitmap(b) }
             }
         }
         scrub.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) { scrubMs = p * 100L; tl.text = tiempo(scrubMs); if (u) preview(false) }
+            override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                scrubMs = p * 100L
+                tl.text = "${Frames.formatMinSec(scrubMs)} (${tiempo(scrubMs)})"
+                if (u) preview(false)
+            }
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) { preview(true) }
         })
         mcard.add(scrub, 0)
-        fun mover(d: Long) { scrubMs = (scrubMs + d).coerceIn(0, videoDur); scrub.progress = (scrubMs / 100).toInt(); tl.text = tiempo(scrubMs); preview(true) }
-        mcard.add(row(btn("◀ 1 s") { mover(-1000) }, btn("◀ 0,1") { mover(-100) }, btn("0,1 ▶") { mover(100) }, btn("1 s ▶") { mover(1000) }))
+        fun moverA(destMs: Long) {
+            scrubMs = destMs.coerceIn(0L, videoDur)
+            scrub.progress = (scrubMs / 100).toInt()
+            tl.text = "${Frames.formatMinSec(scrubMs)} (${tiempo(scrubMs)})"
+            preview(true)
+        }
+        mcard.add(row(btn("◀ 1 s") { moverA(scrubMs - 1000) }, btn("◀ 0,1") { moverA(scrubMs - 100) }, btn("0,1 ▶") { moverA(scrubMs + 100) }, btn("1 s ▶") { moverA(scrubMs + 1000) }))
+        mcard.add(row(btn("⏮ Ir a Inicio") { moverA(rangeStartMs) }, btn("⏭ Ir a Fin") { moverA(rangeEndMs) }))
         mcard.add(btn("📸 Capturar este fotograma", true) {
             val ms = scrubMs
             async {
                 val b = frameAt(ms, 1920, true)
-                if (b != null) agregarCand(ms, b)
-                runOnUiThread { if (b == null) toast("No pude leer ese fotograma") else { toast("Capturado " + tiempo(ms)); showVideo() } }
+                if (b != null) {
+                    val c = agregarCand(ms, b)
+                    c.sel = true
+                    runOnUiThread {
+                        if (c.id !in selectedOrder) selectedOrder.add(c.id)
+                        toast("Capturado ${tiempo(ms)} (seleccionado)")
+                        if (enVideo) rebuildCandGrid()
+                    }
+                } else {
+                    runOnUiThread { toast("No pude leer ese fotograma") }
+                }
             }
         })
         box.add(mcard)
         preview(true)
 
-        val lista = synchronized(cands) { cands.toList() }
-        val ordenada = if (ordenNitidez) lista.sortedByDescending { it.score } else lista.sortedBy { it.ms }
-        val top = Sharpness.mejores(ordenada.map { it.score }, 6)
-        box.add(tv("Fotogramas (${lista.size}) · ★ = de las 6 más nítidas · toca para elegir, mantén para poner ángulo", 14f, SUB))
-        if (lista.isNotEmpty()) {
-            box.add(row(btn(if (ordenNitidez) "Ordenar por tiempo" else "Ordenar por nitidez") { ordenNitidez = !ordenNitidez; showVideo() },
-                btn("Elegir las 6 más nítidas") { ordenada.forEachIndexed { i, c -> c.sel = i in top }; showVideo() }))
+        // ---------- SECCIÓN DE CANDIDATOS (SELECCIÓN MÚLTIPLE SIN PERDER SCROLL) ----------
+        candHeaderTv = tv("", 14f, SUB)
+        box.add(candHeaderTv!!)
+
+        val ctrlBox = vbox()
+        ctrlBox.add(row(
+            btn("✓ Todos") {
+                val lista = synchronized(cands) { cands.toList() }
+                val ordenada = if (ordenNitidez) lista.sortedByDescending { it.score } else lista.sortedBy { it.ms }
+                selectedOrder.clear()
+                ordenada.forEach { it.sel = true; selectedOrder.add(it.id) }
+                refreshCandVisuals()
+            },
+            btn("★ 6 más nítidas") {
+                val lista = synchronized(cands) { cands.toList() }
+                val topIdx = Sharpness.mejores(lista.map { it.score }, 6)
+                val topList = topIdx.map { lista[it] }.sortedByDescending { it.score }
+                val topIds = topList.map { it.id }.toSet()
+                selectedOrder.clear()
+                lista.forEach { it.sel = it.id in topIds }
+                topList.forEach { selectedOrder.add(it.id) }
+                refreshCandVisuals()
+            },
+            btn("✕ Limpiar") {
+                synchronized(cands) { cands.forEach { it.sel = false } }
+                selectedOrder.clear()
+                refreshCandVisuals()
+            }
+        ), 2)
+        btnOrdenCand = btn("") {
+            ordenNitidez = !ordenNitidez
+            rebuildCandGrid()
         }
-        grid(box, ordenada.mapIndexed { i, c ->
-            Triple(c.file, (if (i in top) "★ " else "") + tiempo(c.ms) + (if (c.sel) " ✓" else "") + "\n" + Sharpness.etiqueta(c.score) + " · " + c.score.roundToInt() + (if (c.tag != Angulos.SIN) "\n" + c.tag else ""),
-                { c.sel = !c.sel; showVideo() })
-        }, 3, { ordenada[it].sel }, { i -> elegirAngulo(ordenada[i].tag) { ordenada[i].tag = it; ordenada[i].sel = true; showVideo() } })
-        val n = lista.count { it.sel }
-        if (lista.isNotEmpty()) box.add(btn("💾 Guardar $n seleccionado(s) como referencias", true) { guardarCands(per) })
+        ctrlBox.add(btnOrdenCand!!, 2)
+        candControlsBox = ctrlBox
+        box.add(ctrlBox)
+
+        candGridContainer = vbox()
+        box.add(candGridContainer!!)
+
+        // ---------- BARRA FIJA INFERIOR (SIEMPRE VISIBLE AL HACER SCROLL) ----------
+        val bBar = vbox().apply {
+            setBackgroundColor(CARD)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        bottomSelTv = tv("", 13f, ACC, true)
+        btnSaveSel = btn("💾 Guardar 0", true) { guardarCands(per, false) }
+        btnSaveAndTemplate = btn("▦ Guardar y armar plantilla") { guardarCands(per, true) }
+        bBar.addView(bottomSelTv, lp(m = 2))
+        bBar.addView(row(btnSaveSel!!, btnSaveAndTemplate!!), lp(m = 0))
+        videoBottomBar = bBar
+        wrapper.addView(bBar, LinearLayout.LayoutParams(-1, -2))
+
+        content.addView(wrapper)
+        rebuildCandGrid()
     }
 
-    private fun extraerAuto(prog: TextView) {
+    private fun iniciarExtraccionRango(startMs: Long, endMs: Long, prog: TextView) {
+        if (extrayendo) { toast("Ya hay una extracción en curso"); return }
+        val existingCount = synchronized(cands) { cands.size }
+        if (existingCount == 0) {
+            extraerAuto(startMs, endMs, prog, reemplazar = false)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ya hay $existingCount fotograma(s) en la lista")
+            .setMessage("¿Quieres sumar los nuevos del rango ${Frames.formatMinSec(startMs)} → ${Frames.formatMinSec(endMs)} (sin duplicar tiempos) o reemplazar la lista actual?")
+            .setPositiveButton("Sumar nuevos") { _, _ -> extraerAuto(startMs, endMs, prog, reemplazar = false) }
+            .setNeutralButton("Reemplazar lista") { _, _ -> extraerAuto(startMs, endMs, prog, reemplazar = true) }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun extraerAuto(startMs: Long, endMs: Long, prog: TextView, reemplazar: Boolean) {
         if (mmr == null) return
-        val ts = Frames.tiempos(videoDur, intervaloMs, 60)
+        val ts = Frames.tiemposRango(startMs, endMs, videoDur, intervaloMs, maxFrames)
+        if (ts.isEmpty()) { toast("No hay fotogramas en ese rango"); return }
+        if (reemplazar) {
+            synchronized(cands) { cands.forEach { it.file.delete() }; cands.clear() }
+            selectedOrder.clear()
+            rebuildCandGrid()
+        }
+        val existingTimes = synchronized(cands) { cands.map { it.ms } }
         cancelar = false
-        prog.text = "Extrayendo 0/${ts.size}…"
+        extrayendo = true
+        prog.text = "Extrayendo 0/${ts.size} (${Frames.formatMinSec(startMs)} → ${Frames.formatMinSec(endMs)})…"
         async {
             var k = 0
-            for (t in ts) {
-                if (cancelar) break
-                frameAt(t, 1920, true)?.let { agregarCand(t, it) }
-                k++
-                runOnUiThread { prog.text = "Extrayendo $k/${ts.size}…" }
+            var agregados = 0
+            try {
+                for (t in ts) {
+                    if (cancelar || !enVideo) break
+                    val duplicado = !reemplazar && existingTimes.any { kotlin.math.abs(it - t) < 100L }
+                    if (!duplicado) {
+                        frameAt(t, 1920, true)?.let { agregarCand(t, it); agregados++ }
+                    }
+                    k++
+                    val kk = k
+                    runOnUiThread { prog.text = "Extrayendo $kk/${ts.size} ($agregados nuevos)…" }
+                }
+            } finally {
+                extrayendo = false
+                runOnUiThread {
+                    if (enVideo) {
+                        prog.text = if (cancelar) "Detenido ($agregados agregados)" else "Listo: $agregados fotograma(s) extraídos en ${Frames.formatMinSec(startMs)} → ${Frames.formatMinSec(endMs)}"
+                        rebuildCandGrid()
+                    }
+                }
             }
-            runOnUiThread { if (enVideo) { ordenNitidez = true; showVideo() } }
         }
     }
 
-    private fun guardarCands(per: Persona) {
-        val sel = synchronized(cands) { cands.filter { it.sel } }
-        if (sel.isEmpty()) { toast("Primero elige fotogramas tocándolos"); return }
+    private fun guardarCands(per: Persona, irAPlantillas: Boolean) {
+        val orderedIds = selectedOrder.toList()
+        val allCands = synchronized(cands) { cands.toList() }
+        val byId = allCands.associateBy { it.id }
+        val sel = orderedIds.mapNotNull { byId[it] }.filter { it.sel }
+        if (sel.isEmpty()) { toast("Primero elige uno o más fotogramas tocándolos"); return }
         toast("Guardando ${sel.size}…")
         async {
-            sel.forEach { c ->
-                val b = Img.decodeFile(c.file, 4096) ?: return@forEach
-                agregarRef(per, b, "video " + tiempo(c.ms), c.tag, c.score)
-                Img.saveToGallery(this, b, Img.safeName(per.nombre) + "_frame_" + c.ms + "_" + fecha() + ".jpg", "Referencias/" + Img.safeName(per.nombre), false)
-                c.sel = false
+            var guardadas = 0
+            var omitidas = 0
+            var falloGaleria = 0
+            val nuevasRefs = mutableListOf<Ref>()
+            for (c in sel) {
+                val origenTxt = "video " + tiempo(c.ms)
+                val yaExiste = c.saved || per.refs.any { it.origen == origenTxt && kotlin.math.abs(it.score - c.score) < 0.01 }
+                if (yaExiste) {
+                    omitidas++
+                    c.sel = false
+                    continue
+                }
+                val b = Img.decodeFile(c.file, 2560) ?: continue
+                try {
+                    val ref = agregarRef(per, b, origenTxt, c.tag, c.score)
+                    nuevasRefs.add(ref)
+                    c.saved = true
+                    c.sel = false
+                    guardadas++
+                    val galUri = try {
+                        Img.saveToGallery(this, b, Img.safeName(per.nombre) + "_frame_" + c.ms + "_" + fecha() + ".jpg", "Referencias/" + Img.safeName(per.nombre), false)
+                    } catch (_: Exception) { null }
+                    if (galUri == null) falloGaleria++
+                } finally {
+                    b.recycle()
+                }
             }
-            runOnUiThread { save(); toast("Guardadas ${sel.size} referencias (también en Imágenes/PlantillasIdentidad/Referencias)"); if (enVideo) showVideo() }
+            runOnUiThread {
+                selectedOrder.removeAll(sel.map { it.id }.toSet())
+                save()
+                val msg = buildString {
+                    append("Guardadas $guardadas referencia(s)")
+                    if (omitidas > 0) append(" · $omitidas ya estaban guardadas")
+                    if (falloGaleria > 0) append(" · $falloGaleria no se pudieron copiar a Galería")
+                    else if (guardadas > 0) append(" (también en Galería)")
+                }
+                toast(msg)
+                if (irAPlantillas && (guardadas > 0 || nuevasRefs.isNotEmpty() || per.refs.isNotEmpty())) {
+                    val spec = Layouts.byId(data.layoutActual)
+                    val states = data.panels(per.id, spec)
+                    val pool = if (nuevasRefs.isNotEmpty()) nuevasRefs else per.refs
+                    val asg = AutoFill.asignar(spec.panels, pool.map { RefInfo(it.id, it.tag, it.score) })
+                    asg.forEachIndexed { i, id -> states[i].refId = id; states[i].zoom = 1.0; states[i].panX = 0.0; states[i].panY = 0.0 }
+                    save()
+                    cerrarVideo()
+                    showTab(1)
+                } else if (enVideo) {
+                    refreshCandVisuals()
+                }
+            }
         }
     }
 

@@ -46,6 +46,7 @@ object Img {
         val b = decodeFile(file, side) ?: return null
         val s = side.toDouble() / max(b.width, b.height)
         val t = if (s < 1) Bitmap.createScaledBitmap(b, max(1, (b.width * s).roundToInt()), max(1, (b.height * s).roundToInt()), true) else b
+        if (t !== b) b.recycle()
         cache.put(k, t)
         return t
     }
@@ -79,9 +80,12 @@ object Img {
     fun score(b: Bitmap): Double {
         val s = 512.0 / max(b.width, b.height)
         val sm = if (s < 1) Bitmap.createScaledBitmap(b, max(3, (b.width * s).roundToInt()), max(3, (b.height * s).roundToInt()), true) else b
-        val px = IntArray(sm.width * sm.height)
-        sm.getPixels(px, 0, sm.width, 0, 0, sm.width, sm.height)
-        return Sharpness.laplacianVariance(Sharpness.toGray(px), sm.width, sm.height)
+        val w = sm.width
+        val h = sm.height
+        val px = IntArray(w * h)
+        sm.getPixels(px, 0, w, 0, 0, w, h)
+        if (sm !== b) sm.recycle()
+        return Sharpness.laplacianVariance(Sharpness.toGray(px), w, h)
     }
 
     fun saveJpeg(b: Bitmap, file: File, q: Int = 95) {
@@ -100,11 +104,18 @@ object Img {
         val cr = ctx.contentResolver
         val uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv) ?: return null
         try {
-            cr.openOutputStream(uri)?.use { b.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, if (png) 100 else 95, it) }
+            val ok = cr.openOutputStream(uri)?.use {
+                b.compress(if (png) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, if (png) 100 else 95, it)
+            } ?: false
+            if (!ok) {
+                cr.delete(uri, null, null)
+                return null
+            }
             cv.clear(); cv.put(MediaStore.Images.Media.IS_PENDING, 0)
             cr.update(uri, cv, null, null)
         } catch (e: Exception) {
-            cr.delete(uri, null, null); return null
+            try { cr.delete(uri, null, null) } catch (_: Exception) {}
+            return null
         }
         return uri
     }

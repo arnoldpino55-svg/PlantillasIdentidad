@@ -272,15 +272,60 @@ object Sharpness {
 }
 
 object Frames {
-    /** Tiempos (ms) para sacar un fotograma cada intervaloMs; si superan max, se reparten parejo. */
-    fun tiempos(durMs: Long, intervaloMs: Long, maxFrames: Int): List<Long> {
+    /** Tiempos (ms) para sacar un fotograma cada intervaloMs dentro de [startMs, endMs]; si superan maxFrames, se reparten parejo. */
+    fun tiemposRango(startMs: Long, endMs: Long, durMs: Long, intervaloMs: Long, maxFrames: Int): List<Long> {
         if (durMs <= 0 || intervaloMs <= 0 || maxFrames <= 0) return emptyList()
+        val s = startMs.coerceIn(0L, durMs)
+        val e = endMs.coerceIn(0L, durMs)
+        if (e <= s) return emptyList()
+        val span = e - s
         val out = ArrayList<Long>()
-        var t = min(intervaloMs / 2, durMs / 2)
-        while (t < durMs) { out.add(t); t += intervaloMs }
+        var t = s + min(intervaloMs / 2, span / 2)
+        while (t < e) { out.add(t); t += intervaloMs }
+        if (out.isEmpty()) out.add(s + span / 2)
         if (out.size <= maxFrames) return out
-        val paso = durMs.toDouble() / maxFrames
-        return (0 until maxFrames).map { (paso / 2 + it * paso).toLong() }
+        val paso = span.toDouble() / maxFrames
+        return (0 until maxFrames).map { (s + paso / 2 + it * paso).toLong().coerceIn(s, e) }
+    }
+
+    /** Tiempos (ms) para todo el video (compatibilidad). */
+    fun tiempos(durMs: Long, intervaloMs: Long, maxFrames: Int): List<Long> =
+        tiemposRango(0L, durMs, durMs, intervaloMs, maxFrames)
+
+    /** Parsea minutos y segundos a milisegundos. Segundos deben estar en 0..59. */
+    fun parseMinSec(minStr: String, secStr: String): Long? {
+        val mTxt = minStr.trim()
+        val sTxt = secStr.trim()
+        if (mTxt.isEmpty() && sTxt.isEmpty()) return null
+        val m = if (mTxt.isEmpty()) 0L else mTxt.toLongOrNull() ?: return null
+        val s = if (sTxt.isEmpty()) 0L else sTxt.toLongOrNull() ?: return null
+        if (m < 0L || s < 0L || s >= 60L) return null
+        return (m * 60L + s) * 1000L
+    }
+
+    private fun pad2(n: Long): String = if (n < 10L) "0$n" else "$n"
+
+    /** Formatea ms como mm:ss, o h:mm:ss si >= 1 hora. */
+    fun formatMinSec(ms: Long): String {
+        val totalSec = max(0L, ms / 1000L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) "$h:${pad2(m)}:${pad2(s)}" else "${pad2(m)}:${pad2(s)}"
+    }
+
+    /** Formatea una duración corta en español legible (ej.: "1 min 45 s", "30 s"). */
+    fun formatDuracion(ms: Long): String {
+        val totalSec = max(0L, ms / 1000L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return when {
+            h > 0L -> "$h h ${pad2(m)} min ${pad2(s)} s"
+            m > 0L && s > 0L -> "$m min $s s"
+            m > 0L -> "$m min"
+            else -> "$s s"
+        }
     }
 }
 

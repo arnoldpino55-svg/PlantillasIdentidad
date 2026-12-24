@@ -1,6 +1,7 @@
 package com.arnold.plantillasid
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -125,5 +126,58 @@ class CoreTest {
 
     @Test fun columnasHojaContacto() {
         assertEquals(1, LayoutMath.contactCols(1)); assertEquals(3, LayoutMath.contactCols(6)); assertEquals(6, LayoutMath.contactCols(50))
+    }
+
+    @Test fun tiemposRango_basicoYLimites() {
+        // Rango exacto dentro de un video de 5 minutos (300_000 ms)
+        val r = Frames.tiemposRango(30_000L, 40_000L, 300_000L, 2_000L, 60)
+        assertEquals(listOf(31_000L, 33_000L, 35_000L, 37_000L, 39_000L), r)
+        assertTrue(r.all { it in 30_000L..40_000L })
+
+        // start >= end devuelve vacio
+        assertTrue(Frames.tiemposRango(50_000L, 50_000L, 100_000L, 1_000L, 60).isEmpty())
+        assertTrue(Frames.tiemposRango(60_000L, 20_000L, 100_000L, 1_000L, 60).isEmpty())
+
+        // dur == 0 devuelve vacio
+        assertTrue(Frames.tiemposRango(0L, 10_000L, 0L, 1_000L, 60).isEmpty())
+
+        // end > dur se recorta a dur
+        val clamped = Frames.tiemposRango(8_000L, 999_000L, 10_000L, 1_000L, 60)
+        assertEquals(listOf(8_500L, 9_500L), clamped)
+        assertTrue(clamped.all { it in 8_000L..10_000L })
+
+        // Rango muy corto menor que intervaloMs devuelve al menos 1 fotograma en el centro
+        val corto = Frames.tiemposRango(10_000L, 10_400L, 60_000L, 5_000L, 60)
+        assertEquals(listOf(10_200L), corto)
+
+        // Supera maxFrames: reparte parejo dentro de [start, end]
+        val cap = Frames.tiemposRango(60_000L, 180_000L, 300_000L, 500L, 30)
+        assertEquals(30, cap.size)
+        assertTrue(cap.first() >= 60_000L)
+        assertTrue(cap.last() <= 180_000L)
+    }
+
+    @Test fun parseMinSec_validoEInvalido() {
+        assertEquals(0L, Frames.parseMinSec("0", "0"))
+        assertEquals(30_000L, Frames.parseMinSec("00", "30"))
+        assertEquals(135_000L, Frames.parseMinSec("2", "15"))
+        assertEquals(120_000L, Frames.parseMinSec("2", ""))
+        assertEquals(45_000L, Frames.parseMinSec("", "45"))
+        assertNull(Frames.parseMinSec("", ""))
+        assertNull(Frames.parseMinSec("1", "60"))
+        assertNull(Frames.parseMinSec("1", "99"))
+        assertNull(Frames.parseMinSec("-1", "10"))
+        assertNull(Frames.parseMinSec("abc", "10"))
+    }
+
+    @Test fun formatMinSecYDuracion() {
+        assertEquals("00:00", Frames.formatMinSec(0L))
+        assertEquals("00:30", Frames.formatMinSec(30_000L))
+        assertEquals("02:15", Frames.formatMinSec(135_000L))
+        assertEquals("1:05:09", Frames.formatMinSec(3_909_000L))
+        assertEquals("30 s", Frames.formatDuracion(30_000L))
+        assertEquals("2 min", Frames.formatDuracion(120_000L))
+        assertEquals("1 min 45 s", Frames.formatDuracion(105_000L))
+        assertEquals("1 h 05 min 09 s", Frames.formatDuracion(3_909_000L))
     }
 }
